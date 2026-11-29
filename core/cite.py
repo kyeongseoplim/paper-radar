@@ -11,8 +11,10 @@ import unicodedata
 BIB_TYPE = {"article": "article", "review": "article", "conference-paper": "inproceedings", "preprint": "misc"}
 BIB_VENUE = {"article": "journal", "inproceedings": "booktitle", "misc": "howpublished"}
 RIS_TYPE = {"article": "JOUR", "review": "JOUR", "conference-paper": "CPAPER", "preprint": "UNPB"}
-_BIB_SPECIAL = {"\\": r"\textbackslash{}", "{": r"\{", "}": r"\}", "&": r"\&", "%": r"\%",
-                "$": r"\$", "#": r"\#", "_": r"\_", "~": r"\textasciitilde{}", "^": r"\textasciicircum{}"}
+# 중괄호는 \{ 로 쓰면 bibtex/biber가 여전히 짝을 세어 짝 없는 괄호 하나가 항목 전체를 깨뜨린다 → 짝이 맞는 명령으로
+_BIB_SPECIAL = {"\\": r"\textbackslash{}", "{": r"\textbraceleft{}", "}": r"\textbraceright{}", "&": r"\&",
+                "%": r"\%", "$": r"\$", "#": r"\#", "_": r"\_", "~": r"\textasciitilde{}",
+                "^": r"\textasciicircum{}"}
 
 
 def doi(link: str) -> str:
@@ -27,6 +29,17 @@ def _one_line(s: str) -> str:
 
 def _bib_escape(s: str) -> str:
     return "".join(_BIB_SPECIAL.get(ch, ch) for ch in _one_line(s))
+
+
+def _bib_raw(s: str) -> str:
+    """url·doi는 글자 그대로 두되 중괄호만 URL 인코딩(짝 없는 괄호가 항목을 깨지 않게)."""
+    return _one_line(s).replace("{", "%7B").replace("}", "%7D")
+
+
+def _bib_name(name: str) -> str:
+    """'GBD 2019 Diseases and Injuries Collaborators'처럼 이름 안에 and·쉼표가 있으면 {}로 묶어 한 사람으로."""
+    n = _bib_escape(name)
+    return "{" + n + "}" if re.search(r"\sand\s|,", n, re.I) else n
 
 
 def _ascii_word(s: str) -> str:
@@ -53,14 +66,14 @@ def bibtex(rows: list[dict]) -> str:
     entries = []
     for r in rows:
         kind = BIB_TYPE.get(r.get("type", ""), "misc")
-        fields = [("title", r.get("title")), ("author", " and ".join(r.get("authors") or [])),
-                  (BIB_VENUE[kind], r.get("venue")), ("year", (r.get("date") or "")[:4]),
-                  ("publisher", r.get("publisher")), ("doi", doi(r.get("link", ""))), ("url", r.get("link")),
-                  ("abstract", r.get("abstract"))]
+        fields = [("title", _bib_escape(r.get("title"))),
+                  ("author", " and ".join(_bib_name(a) for a in r.get("authors") or [] if _one_line(a))),
+                  (BIB_VENUE[kind], _bib_escape(r.get("venue"))), ("year", (r.get("date") or "")[:4]),
+                  ("publisher", _bib_escape(r.get("publisher"))), ("doi", _bib_raw(doi(r.get("link", "")))),
+                  ("url", _bib_raw(r.get("link"))), ("abstract", _bib_escape(r.get("abstract")))]
         if kind == "misc" and r.get("type") == "preprint":
             fields.append(("note", "Preprint"))
-        body = ",\n".join(f"  {k} = {{{v if k in ('url', 'doi') else _bib_escape(v)}}}"
-                          for k, v in fields if _one_line(v))
+        body = ",\n".join(f"  {k} = {{{v}}}" for k, v in fields if v)
         entries.append(f"@{kind}{{{_bib_key(r, used)},\n{body}\n}}")
     return "\n\n".join(entries) + "\n"
 

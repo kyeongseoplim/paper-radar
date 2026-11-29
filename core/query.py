@@ -5,7 +5,8 @@
 - 신규 논문: 최근 30일에 3편 미만이면 90일 → 365일로 자동 확장.
 - Key people: 쉼표로 구분. 후보 중 논문 수가 가장 많은 저자를 자동 선택(화면에서 바꿀 수 있음).
 - 트렌드: 키워드 중 하나라도 포함(OR)한 논문으로 넓게 집계 → 연도별 단어가 충분히 모이게.
-  기간은 올해를 포함한 최근 7년(매년 자동으로 넘어감). 올해는 '지금까지' 숫자라 성장률은 지난해까지로 계산.
+  기간은 2020년부터 올해까지(해가 바뀌면 자동으로 한 해 늘어남). 올해는 '지금까지' 숫자라 성장률은 지난해까지,
+  떠오르는 주제는 올해 논문이 지난해의 절반 이상 모였을 때만 올해를 넣는다(1월에 몇 편으로 순위가 흔들리지 않게).
 - 인용 많은 순(선택): 최근 12개월 논문을 인용 수 순으로. 최근 30일 논문은 인용이 거의 0이라 기간을 넓힌다.
 - 좁히기(선택): 세부 분야(OpenAlex subfield)와 제외 단어. 신규 논문·트렌드에 함께 적용. 비우면 예전과 같다.
   예) "traffic forecasting"은 도로 교통(Transportation) 논문이 대부분 → Computer Networks 분야만 고르면 걸러진다.
@@ -21,7 +22,7 @@ PAPER_WINDOWS = (30, 90, 365)
 PEOPLE_WINDOWS = (90, 365)
 MIN_PAPERS = 3
 N_PAPERS = 10
-TREND_SPAN = 7        # 트렌드 연도 수(올해 포함). 2026년이면 2020–2026
+TREND_START = 2020    # 트렌드 첫해(화면·리포트 문구 'since 2020'과 맞춤). 마지막 해는 올해
 CITED_DAYS = 365      # 인용 많은 순으로 볼 기간
 MAX_KEYWORDS = 5
 MAX_PEOPLE = 3
@@ -176,15 +177,29 @@ def person_papers(client: oa.OpenAlex, author_id: str, n: int = N_PAPERS) -> dic
 
 
 def trend_years(today: dt.date | None = None) -> tuple[int, int]:
-    """(첫해, 올해). 해가 바뀌면 자동으로 한 칸씩 넘어간다."""
-    y = (today or dt.date.today()).year
-    return y - TREND_SPAN + 1, y
+    """(2020, 올해). 해가 바뀌면 마지막 해가 자동으로 늘어난다."""
+    return TREND_START, (today or dt.date.today()).year
 
 
 def trend(client: oa.OpenAlex, groups=None, author_ids=None, stop_terms=(), years=None,
           scope: oa.Scope = oa.NO_SCOPE, today: dt.date | None = None) -> dict:
-    """years를 비우면 trend_years(). 마지막 해가 올해면 partial(지금까지 숫자)이고 성장률은 지난해까지."""
-    y0, y1 = years or trend_years(today)
+    """years를 비우면 trend_years(). 마지막 해가 올해면 partial(지금까지 숫자)이고 성장률은 지난해까지.
+
+    새해 직후처럼 올해 범위가 저장본에 없는데 OpenAlex도 실패하면, 지난해까지 범위(저장본이 있음)로 그린다."""
+    args = (client, groups, author_ids, stop_terms, scope, today)
+    if years:
+        return _trend(*args, years)
+    y0, y1 = trend_years(today)
+    try:
+        return _trend(*args, (y0, y1))
+    except oa.FetchError:
+        if y1 - 1 <= y0:
+            raise
+        return _trend(*args, (y0, y1 - 1))
+
+
+def _trend(client, groups, author_ids, stop_terms, scope, today, years) -> dict:
+    y0, y1 = years
     partial = y1 >= (today or dt.date.today()).year
     counts, m0 = oa.year_counts(client, y0, y1, groups=groups, author_ids=author_ids, scope=scope)
     stops = [_key(s) for s in stop_terms if _key(s)]
@@ -196,7 +211,10 @@ def trend(client: oa.OpenAlex, groups=None, author_ids=None, stop_terms=(), year
     done = y1 - 1 if partial else y1   # 성장률의 끝 = 마지막으로 다 모인 해
     first = next((y for y in range(y0, done + 1) if counts[y] > 0), None)
     growth = counts[done] / counts[first] if first is not None and first != done else None
-    return {"counts": counts, "freqs": freqs, "rising": rising(freqs, counts),
+    # 떠오르는 주제: 올해 논문이 지난해의 절반 이상 모였을 때만 올해를 넣는다(1월의 몇 편이 순위를 흔들지 않게)
+    rise_to = y1 if (not partial or counts[y1] * 2 >= counts.get(done, 0)) else done
+    return {"counts": counts, "freqs": freqs,
+            "rising": rising({y: f for y, f in freqs.items() if y <= rise_to}, counts), "rising_to": rise_to,
             "growth": growth, "growth_from": first, "growth_to": done,
             "years": (y0, y1), "partial": y1 if partial else None, "metas": metas}
 

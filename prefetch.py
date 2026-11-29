@@ -5,6 +5,7 @@
     .venv/Scripts/python prefetch.py --fresh                          # 저장본 무시하고 전부 새로 받기
 
 앱과 똑같은 엔진(core/query.py)을 쓰므로, 같은 검색어를 앱에 넣으면 저장본이 바로 쓰입니다.
+트렌드는 2020년~올해라 해가 바뀌면 새 저장본이 필요합니다(1월에 한 번 다시 실행). 그 전까지는 앱이 지난해까지 범위로 그립니다.
 """
 from __future__ import annotations
 

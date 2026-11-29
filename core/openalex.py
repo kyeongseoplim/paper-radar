@@ -29,7 +29,6 @@ SELECT = ("id,display_name,publication_date,authorships,primary_location,doi,cit
           "abstract_inverted_index,open_access,best_oa_location")
 # 정렬: date = 최신순(기본, 캐시 키 그대로), cited = 인용 많은 순
 SORTS = {"date": "publication_date:desc", "cited": "cited_by_count:desc"}
-ABSTRACT_MAX = 2500  # 화면에 펼쳐 보이는 초록 최대 글자 수
 
 
 class FetchError(RuntimeError):
@@ -67,8 +66,11 @@ class OpenAlex:
         found = [c for c in (_read(d / _fname(cache_key)) for d in (CACHE_DIR, SEED_DIR)) if c]
         return max(found, key=lambda c: c["saved_at"]) if found else None
 
-    def get(self, path: str, params: dict, cache_key: str):
-        """(data, meta) 반환. meta["source"]: live | cache | stale(실시간 실패 후 저장본)."""
+    def get(self, path: str, params: dict, cache_key: str, optional: bool = False):
+        """(data, meta) 반환. meta["source"]: live | cache | stale(실시간 실패 후 저장본).
+
+        optional=True: 화면에서 골랐을 때만 부르는 조회(예: 인용 많은 순). 앱에서는 기다리지 않는다 —
+        재시도 없이 한 번만 묻고, 이번 실행에서 이미 429를 맞았으면 묻지도 않고 바로 실패한다."""
         cached = self._cached(cache_key)
         if cached:
             age = dt.datetime.now() - dt.datetime.fromisoformat(cached["saved_at"])
@@ -80,8 +82,11 @@ class OpenAlex:
             raise FetchError("Offline mode is on and there is no saved result for this search.")
         if cached and self._blocked and not self.patient:
             return cached["data"], {"source": "stale", "saved_at": cached["saved_at"], "error": "429"}
+        quick = optional and not self.patient
+        if quick and self._blocked:
+            raise FetchError("OpenAlex is busy right now (rate limit). Please try again in a minute.")
         try:
-            data = self._live(path, params, MAX_RETRY if (self.patient or not cached) else 0)
+            data = self._live(path, params, 0 if quick else (MAX_RETRY if (self.patient or not cached) else 0))
         except Exception as e:  # 네트워크 오류, 429, 5xx
             if cached:
                 return cached["data"], {"source": "stale", "saved_at": cached["saved_at"], "error": str(e)}
@@ -175,27 +180,35 @@ def norm_name(s: str) -> str:
     return re.sub(r"[^a-z]", "", clean(s).lower())
 
 
-def abstract_text(inv: dict | None, limit: int = ABSTRACT_MAX) -> str:
-    """OpenAlex 초록(단어 → 위치 목록)을 문장으로 되돌린다. 없으면 빈 문자열(예전 저장본·초록 없는 논문)."""
+# 초록 앞의 꼬리표만 뗀다: 'Abstract: …', 'ABSTRACT—…', 'Abstract We …', 'AbstractWe …'.
+# 'Abstractive …', 'Abstraction …', 'Abstract interpretation is …'(소문자로 이어짐)은 그대로 둔다.
+_ABSTRACT_LABEL = re.compile(r"^(?i:abstract)(?:\s*[:.\-–—]\s*|\s+(?=[A-Z0-9])|(?=[A-Z]))")
+
+
+def abstract_text(inv: dict | None) -> str:
+    """OpenAlex 초록(단어 → 위치 목록)을 문장으로 되돌린다(자르지 않음). 없으면 빈 문자열(예전 저장본·초록 없는 논문)."""
     if not isinstance(inv, dict) or not inv:
         return ""
     words = sorted((p, w) for w, ps in inv.items() for p in (ps or []) if isinstance(p, int))
     text = re.sub(r"\s+", " ", " ".join(w for _, w in words)).strip()
-    text = re.sub(r"^abstract\s*[:.\-–—]?\s*", "", text, flags=re.I)  # 'Abstract: …', 'ABSTRACT …'
-    if len(text) > limit:
-        text = text[:limit].rsplit(" ", 1)[0] + " …"
-    return clean(text)
+    return clean(_ABSTRACT_LABEL.sub("", text))
+
+
+def clip(text: str, limit: int) -> str:
+    """화면용으로 limit 글자 안에서 단어 경계에서 자르고 ' …'를 붙인다. 내보내기에는 원문 전체를 쓴다."""
+    if len(text) <= limit:
+        return text
+    return text[:limit].rsplit(" ", 1)[0] + " …"
 
 
 def free_copy(w: dict) -> tuple[str, str]:
-    """무료로 읽을 수 있는 원문 (url, "pdf" | "page"). 없으면 ("", "")."""
+    """무료로 읽을 수 있는 원문 (url, "pdf" | "page"). 없거나 http(s) 주소가 아니면 ("", "")."""
     best = w.get("best_oa_location") or {}
-    if best.get("pdf_url"):
-        return best["pdf_url"], "pdf"
-    url = (w.get("open_access") or {}).get("oa_url") or best.get("landing_page_url") or ""
-    if not url:
+    url = best.get("pdf_url") or (w.get("open_access") or {}).get("oa_url") or best.get("landing_page_url") or ""
+    if not re.match(r"https?://", url, re.I):
         return "", ""
-    return url, ("pdf" if re.search(r"\.pdf($|\?)|/pdf/", url, re.I) else "page")
+    pdf = url == best.get("pdf_url") or re.search(r"\.pdf($|\?)|/pdf/", url, re.I)
+    return url, ("pdf" if pdf else "page")
 
 
 def parse_work(w: dict) -> dict:
@@ -244,8 +257,11 @@ def recent_works(client: OpenAlex, groups, days: int, n: int, scope: Scope = NO_
     filt = kw_filters(groups) + scope.filters() + window(days) + [f"type:{WORK_TYPES}"]
     params = {"filter": ",".join(filt), "sort": SORTS[sort],
               "per-page": min(50, n * 2 + 5), "select": SELECT}
-    tail = "" if sort == "date" else f"|s:{sort}"
-    data, meta = client.get("works", params, f"recent|{gkey(groups)}|{days}|{n}{scope.key()}{tail}")
+    key = f"recent|{gkey(groups)}|{days}|{n}{scope.key()}"
+    if sort == "date":
+        data, meta = client.get("works", params, key)
+    else:  # 화면에서 골랐을 때만 부르는 조회: 기다리지 않는다
+        data, meta = client.get("works", params, f"{key}|s:{sort}", optional=True)
     rows = tidy([parse_work(w) for w in data["results"]], order=sort)[:n]
     return rows, data["meta"]["count"], meta
 

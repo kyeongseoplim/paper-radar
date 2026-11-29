@@ -30,6 +30,7 @@ def test_free_copy_without_pdf_is_a_page_and_closed_papers_have_none():
                 open_access={"is_oa": True, "oa_url": "https://repo.org/x"})
     assert oa.free_copy(page) == ("https://repo.org/x", "page")
     assert oa.free_copy(dict(WORK, best_oa_location=None, open_access={"is_oa": False, "oa_url": None})) == ("", "")
+    assert oa.free_copy(dict(WORK, best_oa_location={"pdf_url": "javascript:alert(1)"})) == ("", "")
 
 
 def test_old_saved_results_still_parse():
@@ -37,18 +38,35 @@ def test_old_saved_results_still_parse():
     assert r["abstract"] == "" and r["free_url"] == "" and r["link"] == "https://openalex.org/W2"
 
 
-def test_long_abstract_is_cut_at_a_word():
+def _abstract(text):
+    return oa.abstract_text({w: [i] for i, w in enumerate(text.split())})
+
+
+def test_only_an_abstract_label_is_dropped_not_real_words():
+    assert _abstract("Abstract: we study O-RAN") == "we study O-RAN"
+    assert _abstract("ABSTRACT— This paper studies") == "This paper studies"
+    assert _abstract("Abstract We study O-RAN") == "We study O-RAN"
+    assert _abstract("AbstractWe study O-RAN") == "We study O-RAN"
+    for keep in ("Abstractive summarization condenses text", "Abstraction layers hide detail",
+                 "Abstracts of talks are listed", "Abstract interpretation is a theory"):
+        assert _abstract(keep) == keep
+
+
+def test_full_abstract_is_kept_and_only_the_screen_copy_is_cut():
     inv = {f"w{i}": [i] for i in range(2000)}
-    text = oa.abstract_text(inv, limit=50)
-    assert len(text) <= 52 and text.endswith(" …") and not text[:-2].endswith(" ")
+    full = oa.parse_work(dict(WORK, abstract_inverted_index=inv))["abstract"]
+    assert full.endswith("w1999")                                   # exports get every word
+    short = oa.clip(full, 50)
+    assert len(short) <= 52 and short.endswith(" …") and not short[:-2].endswith(" ")
+    assert oa.clip("short text", 50) == "short text"
 
 
 class WorksClient:
     def __init__(self, results):
-        self.results, self.params, self.key = results, None, None
+        self.results, self.params, self.key, self.optional = results, None, None, None
 
-    def get(self, path, params, cache_key):
-        self.params, self.key = params, cache_key
+    def get(self, path, params, cache_key, optional=False):
+        self.params, self.key, self.optional = params, cache_key, optional
         return {"results": self.results, "meta": {"count": 123}}, {"source": "live", "saved_at": "2026-11-29T00:00:00"}
 
 
@@ -60,6 +78,7 @@ def test_most_cited_asks_openalex_by_citations_and_keeps_that_order():
     out = query.cited_papers(client, [("O-RAN",)])
     assert client.params["sort"] == "cited_by_count:desc"
     assert client.key.endswith("|s:cited") and "|365|" in client.key
+    assert client.optional is True                                   # on-demand call: never waits on a 429
     assert [r["cited"] for r in out["rows"]] == [80, 50] and out["total"] == 123 and out["days"] == 365
 
 
@@ -67,24 +86,63 @@ def test_newest_keeps_the_old_cache_key_so_seed_cache_still_works():
     client = WorksClient([])
     oa.recent_works(client, [("O-RAN", "Open RAN")], 30, 10)
     assert client.key == "recent|o-ran|open ran|30|10" and client.params["sort"] == "publication_date:desc"
-    assert "abstract_inverted_index" in client.params["select"]
+    assert "abstract_inverted_index" in client.params["select"] and client.optional is False
+
+
+def _offline_less_client(monkeypatch, patient=False):
+    """Real OpenAlex client with no saved copy; _live records how many retries it was given."""
+    client = oa.OpenAlex(patient=patient)
+    calls = []
+    monkeypatch.setattr(client, "_cached", lambda key: None)
+
+    def busy(path, params, retries):
+        calls.append(retries)
+        client._blocked = True
+        raise oa.FetchError("OpenAlex is busy right now (rate limit). Please try again in a minute.")
+    monkeypatch.setattr(client, "_live", busy)
+    return client, calls
+
+
+def test_optional_call_does_not_retry_and_skips_once_blocked(monkeypatch):
+    client, calls = _offline_less_client(monkeypatch)
+    for _ in range(2):
+        try:
+            client.get("works", {}, "k", optional=True)
+        except oa.FetchError:
+            pass
+    assert calls == [0]                     # one quick try, then no request at all while blocked
+    client2, calls2 = _offline_less_client(monkeypatch)
+    try:
+        client2.get("works", {}, "k")
+    except oa.FetchError:
+        pass
+    assert calls2 == [oa.MAX_RETRY]         # regular calls keep their retries
+    client3, calls3 = _offline_less_client(monkeypatch, patient=True)
+    try:
+        client3.get("works", {}, "k", optional=True)
+    except oa.FetchError:
+        pass
+    assert calls3 == [oa.MAX_RETRY]         # prefetch (patient) still retries
 
 
 class TrendClient:
-    def __init__(self, counts):
-        self.counts = counts
+    def __init__(self, counts, words=None, fail_years=()):
+        self.counts, self.words, self.fail_years = counts, words or {}, set(fail_years)
 
     def get(self, path, params, cache_key):
         meta = {"source": "live", "saved_at": "2026-11-29T00:00:00"}
+        if any(str(y) in cache_key for y in self.fail_years):
+            raise oa.FetchError("Offline mode is on and there is no saved result for this search.")
         if params["group_by"] == "publication_year":
             return {"group_by": [{"key": str(y), "count": n} for y, n in self.counts.items()]}, meta
         year = int(params["filter"].rsplit("publication_year:", 1)[1])
-        return {"group_by": [{"key_display_name": "edge AI", "count": year - 2015}]}, meta
+        words = self.words.get(year, {"edge AI": year - 2015})
+        return {"group_by": [{"key_display_name": k, "count": n} for k, n in words.items()]}, meta
 
 
-def test_trend_years_roll_with_the_calendar():
+def test_trend_years_start_in_2020_and_grow_with_the_calendar():
     assert query.trend_years(dt.date(2026, 11, 29)) == (2020, 2026)
-    assert query.trend_years(dt.date(2027, 1, 2)) == (2021, 2027)
+    assert query.trend_years(dt.date(2027, 1, 2)) == (2020, 2027)
 
 
 def test_trend_includes_this_year_but_growth_stops_at_last_full_year():
@@ -93,6 +151,24 @@ def test_trend_includes_this_year_but_growth_stops_at_last_full_year():
     t = query.trend(TrendClient(counts), groups=[("O-RAN",)], today=dt.date(2026, 11, 29))
     assert t["years"] == (2020, 2026) and t["partial"] == 2026 and 2026 in t["freqs"]
     assert (t["growth_from"], t["growth_to"]) == (2020, 2025) and t["growth"] == 6.0
+
+
+def test_rising_topics_wait_until_this_year_has_enough_papers():
+    counts = {y: 1000 for y in range(2020, 2027)}
+    words = {y: {"edge AI": 20 * (y - 2019)} for y in range(2020, 2027)}
+    counts[2027], words[2027] = 6, {"Satellite": 6, "edge AI": 0}      # a few days into January
+    early = query.trend(TrendClient(counts, words), groups=[("O-RAN",)], today=dt.date(2027, 1, 3))
+    assert early["rising_to"] == 2026 and [r["keyword"] for r in early["rising"]] == ["edge AI"]
+    assert early["rising"][0]["recent_label"] == "2025–2026"
+    counts[2027], words[2027] = 900, {"edge AI": 160}                  # late in the year: this year counts
+    late = query.trend(TrendClient(counts, words), groups=[("O-RAN",)], today=dt.date(2027, 11, 29))
+    assert late["rising_to"] == 2027 and late["rising"][0]["recent_label"] == "2026–2027"
+
+
+def test_trend_falls_back_to_last_year_when_this_year_is_not_saved():
+    counts = {y: 10 for y in range(2020, 2027)}
+    t = query.trend(TrendClient(counts, fail_years=[2027]), groups=[("O-RAN",)], today=dt.date(2027, 1, 2))
+    assert t["years"] == (2020, 2026) and t["partial"] is None and t["growth_to"] == 2026
 
 
 def test_trend_over_past_years_is_complete():
@@ -125,6 +201,21 @@ def test_ris_has_one_record_per_paper_with_crlf():
     assert first[0] == "TY  - JOUR" and "AU  - Tommaso Melodia" in first and "AU  - Ana Müller" in first
     assert "DO  - 10.1109/JSAC.2026.1" in first and "DA  - 2026/11/02" in first and "PY  - 2026" in first
     assert "TY  - UNPB" in text and "TY  - CPAPER" in text
+
+
+def test_bibtex_stays_balanced_and_keeps_group_authors_whole():
+    row = dict(ROWS[0], title="Sets {x_i with a lone brace", link="https://doi.org/10.1/a{b",
+               authors=["GBD 2019 Diseases and Injuries Collaborators", "Jane Doe"])
+    bib = cite.bibtex([row])
+    body = bib.split("\n", 1)[1]
+    depth = 0
+    for ch in body:                       # bibtex counts every brace, escaped or not
+        depth += (ch == "{") - (ch == "}")
+        assert depth >= -1
+    assert depth == -1                    # only the entry's closing brace is left over
+    assert r"title = {Sets \textbraceleft{}x\_i with a lone brace}" in bib
+    assert "author = {{GBD 2019 Diseases and Injuries Collaborators} and Jane Doe}" in bib
+    assert "url = {https://doi.org/10.1/a%7Bb}" in bib
 
 
 def test_doi_only_from_doi_links():

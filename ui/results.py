@@ -16,6 +16,7 @@ from core import query
 from ui import style
 
 PHRASE = {30: "the last 30 days", 90: "the last 3 months", 365: "the last 12 months"}
+ABSTRACT_SHOWN = 2500  # 카드에 펼쳐 보이는 초록 최대 글자 수(내보내기는 전체)
 TITLE = {30: "This month in your field", 90: "The last 3 months in your field", 365: "The past year in your field"}
 SURVEY_URL = "https://docs.google.com/forms/d/e/1FAIpQLSdGzhG6JRkWCYVnj3MOtpUZnQpH9N330myd1wUWRK_iC81jMw/viewform"
 
@@ -174,7 +175,7 @@ def _paper_html(r: dict, stars: set[str]) -> str:
     if r.get("abstract"):
         abstract = ('<details style="margin-top:8px"><summary style="cursor:pointer;color:#0F766E;font-size:13px;'
                     'font-weight:600">Abstract</summary><p style="font-size:13.5px;line-height:1.55;color:#334155;'
-                    f'margin:6px 0 0">{html.escape(r["abstract"])}</p></details>')
+                    f'margin:6px 0 0">{html.escape(oa.clip(r["abstract"], ABSTRACT_SHOWN))}</p></details>')
     return (f'<div class="pr-paper"><div class="pr-top"><span class="pr-badge">'
             f'{style.TYPE_LABEL.get(r["type"], r["type"].title() or "Paper")}</span>{style.fmt_date(r["date"])}</div>'
             f'<a class="pr-title" href="{html.escape(r["link"], quote=True)}" target="_blank" rel="noopener">'
@@ -218,7 +219,16 @@ def _downloads(rows, name: str) -> None:
 
 def _section_papers(client, radar, stars) -> None:
     p = radar["papers"]
-    days = p["days"] if p else 30
+    # 정렬은 제목보다 먼저 정한다(인용순은 최근 12개월이라 제목이 달라짐). 위젯 값은 세션에 이미 있다
+    cited = bool(p) and "papers" not in radar["errors"] and st.session_state.get("sort_papers") == "Most cited"
+    shown, cited_error = p, None
+    if cited:
+        try:  # 고를 때만 부르는 조회: 기다리지 않고, 안 되면 최신순 목록을 그대로 보여 준다
+            with st.spinner("Finding the most cited papers of the past 12 months…"):
+                shown = query.cited_papers(client, radar["groups"], scope=radar["scope"])
+        except oa.FetchError as e:
+            shown, cited, cited_error = p, False, str(e)
+    days = shown["days"] if shown else 30
     style.section_head("01", "NEW PAPERS", TITLE[days], first=True)
     if "papers" in radar["errors"]:
         st.error(radar["errors"]["papers"], icon=":material/error:")
@@ -228,27 +238,23 @@ def _section_papers(client, radar, stars) -> None:
         return
     left, right = st.columns([3, 2], vertical_alignment="center")
     with left:
-        order = st.segmented_control("Sort", ["Newest", "Most cited"], default="Newest", key="sort_papers",
-                                     label_visibility="collapsed",
-                                     help="Most cited looks at the past 12 months, because papers from the last "
-                                          "few weeks have hardly any citations yet.") or "Newest"
+        st.segmented_control("Sort", ["Newest", "Most cited"], default="Newest", key="sort_papers",
+                             label_visibility="collapsed")
     with right:
         view = st.segmented_control("View", ["Cards", "Table"], default="Cards", key="view_papers",
                                     label_visibility="collapsed") or "Cards"
+    if cited_error:
+        st.warning(f"Most cited is not available right now, so the newest papers are shown. {cited_error}",
+                   icon=":material/warning:")
     notes = [f'Searching titles and abstracts for: {html.escape(radar["query_text"])}']
     if radar["scope"]:
         notes.append(_scope_text(radar))
-    if order == "Most cited":
-        try:
-            with st.spinner("Finding the most cited papers of the past 12 months…"):
-                shown = query.cited_papers(client, radar["groups"], scope=radar["scope"])
-        except oa.FetchError as e:
-            st.error(str(e), icon=":material/error:")
-            return
+    if cited:
         style.source_line([shown["meta"]])
+        notes.insert(0, f'Most cited first, among papers from {PHRASE[shown["days"]]} '
+                        '(papers from the last few weeks have hardly any citations yet).')
         tail = f'Showing the {len(shown["rows"])} most cited of {shown["total"]:,} papers from {PHRASE[shown["days"]]}.'
     else:
-        shown = p
         if p["widened_from"]:
             n0 = p["first_total"]
             notes.insert(0, f'Only {n0} paper{"s" if n0 != 1 else ""} in the last {p["widened_from"]} days, '
@@ -265,7 +271,7 @@ def _section_papers(client, radar, stars) -> None:
         _cards(shown["rows"], stars)
     if shown["total"] > len(shown["rows"]):
         st.html(f'<p class="pr-note">{tail}</p>')
-    _downloads(shown["rows"], "paper_radar_most_cited" if order == "Most cited" else "paper_radar")
+    _downloads(shown["rows"], "paper_radar_most_cited" if cited else "paper_radar")
 
 
 def _pick(name: str) -> None:
@@ -368,9 +374,11 @@ def _section_trends(client, radar) -> None:
             f'<span class="pr-note">{r["base"]:.1%} → {r["recent"]:.1%}</span></div>'
             f'<div class="bar"><i style="width:{max(4, r["delta"] / top * 100):.0f}%"></i></div>'
             f'<b>+{r["delta"] * 100:.1f} pp</b></div>' for r in rise)
+        partial = data.get("partial")
+        so_far = f" ({partial} so far)" if partial and data.get("rising_to") == partial else ""
         st.html(f'<div style="margin-top:22px">{style.eyebrow("RISING TOPICS")}'
                 f'<p class="pr-sub">Share of papers tagged with each keyword, {rise[0]["base_label"]} → '
-                f'{rise[0]["recent_label"]}</p>{rows}</div>')
+                f'{rise[0]["recent_label"]}{so_far}</p>{rows}</div>')
 
 
 def _section_weekly() -> None:
