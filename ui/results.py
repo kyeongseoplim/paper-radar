@@ -1,5 +1,8 @@
-"""Screen 2 — results: summary + KPIs, narrow panel, 01 new papers, 02 key people, 03 trends, 04 summaries (soon),
-survey link. The narrow panel writes ?fields=…&exclude=… into the URL, so a narrowed radar can be shared too."""
+"""Screen 2 — results: summary + KPIs, narrow panel, 01 new papers, 02 key people, 03 trends, 04 weekly email,
+survey link. The narrow panel writes ?fields=…&exclude=… into the URL, so a narrowed radar can be shared too.
+
+Paper cards here are drawn by _cards (abstract to expand + free PDF link). style.paper_cards stays as it is
+because the weekly report page (ui/report.py) uses it too."""
 from __future__ import annotations
 
 import html
@@ -7,11 +10,13 @@ import html
 import pandas as pd
 import streamlit as st
 
+from core import cite
 from core import openalex as oa
 from core import query
 from ui import style
 
 PHRASE = {30: "the last 30 days", 90: "the last 3 months", 365: "the last 12 months"}
+ABSTRACT_SHOWN = 2500  # 카드에 펼쳐 보이는 초록 최대 글자 수(내보내기는 전체)
 TITLE = {30: "This month in your field", 90: "The last 3 months in your field", 365: "The past year in your field"}
 SURVEY_URL = "https://docs.google.com/forms/d/e/1FAIpQLSdGzhG6JRkWCYVnj3MOtpUZnQpH9N330myd1wUWRK_iC81jMw/viewform"
 
@@ -29,7 +34,7 @@ def _growth_kpi(field) -> tuple[str, str]:
     if not field or not field.get("growth"):
         return "—", "Not enough data"
     g = field["growth"]
-    return (f"×{g:.0f}" if g >= 10 else f"×{g:.1f}"), f'papers per year, {field["growth_from"]} → {query.TREND_YEARS[1]}'
+    return (f"×{g:.0f}" if g >= 10 else f"×{g:.1f}"), f'papers per year, {field["growth_from"]} → {field["growth_to"]}'
 
 
 def _header(radar) -> None:
@@ -152,22 +157,78 @@ def _section_refine(radar) -> None:
             st.html('<p class="pr-note" style="margin:4px 0 0">Field choices are not available right now.</p>')
 
 
-def _papers_table(rows) -> None:
-    df = pd.DataFrame([{
+# ---------- 논문 카드·표·내보내기 ----------
+
+def _paper_html(r: dict, stars: set[str]) -> str:
+    """style.paper_cards 와 같은 카드 + 무료 원문 링크 + 펼치는 초록(<details>, 눌러도 다시 계산하지 않음)."""
+    names = r["authors"]
+    shown = [f'<span class="pr-star">★ {html.escape(a)}</span>' if oa.norm_name(a) in stars else html.escape(a)
+             for a in names[:6]]
+    more = f" … +{len(names) - 6}" if len(names) > 6 else ""
+    cites = f'{r["cited"]:,} citation{"s" if r["cited"] != 1 else ""}'
+    meta = [html.escape(r["venue"] or "Venue unknown"), cites]
+    if r.get("free_url"):
+        label = "Free PDF" if r.get("free_kind") == "pdf" else "Free to read"
+        meta.append(f'<a href="{html.escape(r["free_url"], quote=True)}" target="_blank" rel="noopener" '
+                    f'style="color:#0F766E;font-weight:600">{label} ↗</a>')
+    abstract = ""
+    if r.get("abstract"):
+        abstract = ('<details style="margin-top:8px"><summary style="cursor:pointer;color:#0F766E;font-size:13px;'
+                    'font-weight:600">Abstract</summary><p style="font-size:13.5px;line-height:1.55;color:#334155;'
+                    f'margin:6px 0 0">{html.escape(oa.clip(r["abstract"], ABSTRACT_SHOWN))}</p></details>')
+    return (f'<div class="pr-paper"><div class="pr-top"><span class="pr-badge">'
+            f'{style.TYPE_LABEL.get(r["type"], r["type"].title() or "Paper")}</span>{style.fmt_date(r["date"])}</div>'
+            f'<a class="pr-title" href="{html.escape(r["link"], quote=True)}" target="_blank" rel="noopener">'
+            f'{html.escape(r["title"])} ↗</a>'
+            f'<div class="pr-meta">{" · ".join(meta)}</div>'
+            f'<div class="pr-authors">{", ".join(shown) or "Authors unknown"}{more}</div>{abstract}</div>')
+
+
+def _cards(rows: list[dict], stars: set[str]) -> None:
+    st.markdown("".join(_paper_html(r, stars) for r in rows), unsafe_allow_html=True)
+
+
+def _table_rows(rows) -> list[dict]:
+    return [{
         "Date": r["date"], "Title": r["title"],
         "Authors": ", ".join(r["authors"][:4]) + (f" +{len(r['authors']) - 4}" if len(r["authors"]) > 4 else ""),
         "Venue": r["venue"], "Publisher": r["publisher"], "Type": style.TYPE_LABEL.get(r["type"], r["type"]),
-        "Citations": r["cited"], "Link": r["link"],
-    } for r in rows])
-    st.dataframe(df, hide_index=True, width="stretch",
-                 column_config={"Link": st.column_config.LinkColumn("Link", display_text="Open")})
-    st.download_button("Download CSV", df.to_csv(index=False).encode("utf-8-sig"), file_name="paper_radar.csv",
-                       mime="text/csv", icon=":material/download:")
+        "Citations": r["cited"], "Link": r["link"], "Free full text": r.get("free_url") or None,
+    } for r in rows]
 
 
-def _section_papers(radar, stars) -> None:
+def _papers_table(rows) -> None:
+    st.dataframe(pd.DataFrame(_table_rows(rows)), hide_index=True, width="stretch",
+                 column_config={"Link": st.column_config.LinkColumn("Link", display_text="Open"),
+                                "Free full text": st.column_config.LinkColumn("Free full text", display_text="Open")})
+
+
+def _downloads(rows, name: str) -> None:
+    """CSV(표 그대로 + 초록)와 Zotero·Mendeley·EndNote용 BibTeX/RIS."""
+    csv = pd.DataFrame([{**t, "Abstract": r.get("abstract", "")} for t, r in zip(_table_rows(rows), rows)])
+    with st.container(horizontal=True, key=f"dl_{name}"):
+        st.download_button("CSV", csv.to_csv(index=False).encode("utf-8-sig"), file_name=f"{name}.csv",
+                           mime="text/csv", icon=":material/download:", key=f"dl_csv_{name}")
+        st.download_button("BibTeX", cite.bibtex(rows).encode("utf-8"), file_name=f"{name}.bib",
+                           mime="application/x-bibtex", icon=":material/download:", key=f"dl_bib_{name}",
+                           help="For Zotero, Mendeley, JabRef or LaTeX.")
+        st.download_button("RIS", cite.ris(rows).encode("utf-8"), file_name=f"{name}.ris",
+                           mime="application/x-research-info-systems", icon=":material/download:",
+                           key=f"dl_ris_{name}", help="For EndNote, Zotero or Mendeley.")
+
+
+def _section_papers(client, radar, stars) -> None:
     p = radar["papers"]
-    days = p["days"] if p else 30
+    # 정렬은 제목보다 먼저 정한다(인용순은 최근 12개월이라 제목이 달라짐). 위젯 값은 세션에 이미 있다
+    cited = bool(p) and "papers" not in radar["errors"] and st.session_state.get("sort_papers") == "Most cited"
+    shown, cited_error = p, None
+    if cited:
+        try:  # 고를 때만 부르는 조회: 기다리지 않고, 안 되면 최신순 목록을 그대로 보여 준다
+            with st.spinner("Finding the most cited papers of the past 12 months…"):
+                shown = query.cited_papers(client, radar["groups"], scope=radar["scope"])
+        except oa.FetchError as e:
+            shown, cited, cited_error = p, False, str(e)
+    days = shown["days"] if shown else 30
     style.section_head("01", "NEW PAPERS", TITLE[days], first=True)
     if "papers" in radar["errors"]:
         st.error(radar["errors"]["papers"], icon=":material/error:")
@@ -175,26 +236,42 @@ def _section_papers(radar, stars) -> None:
     if not p:
         st.info("Add keywords on the search page to see new papers.", icon=":material/info:")
         return
+    left, right = st.columns([3, 2], vertical_alignment="center")
+    with left:
+        st.segmented_control("Sort", ["Newest", "Most cited"], default="Newest", key="sort_papers",
+                             label_visibility="collapsed")
+    with right:
+        view = st.segmented_control("View", ["Cards", "Table"], default="Cards", key="view_papers",
+                                    label_visibility="collapsed") or "Cards"
+    if cited_error:
+        st.warning(f"Most cited is not available right now, so the newest papers are shown. {cited_error}",
+                   icon=":material/warning:")
     notes = [f'Searching titles and abstracts for: {html.escape(radar["query_text"])}']
     if radar["scope"]:
         notes.append(_scope_text(radar))
-    if p["widened_from"]:
-        n0 = p["first_total"]
-        notes.insert(0, f'Only {n0} paper{"s" if n0 != 1 else ""} in the last {p["widened_from"]} days, '
-                        f'so we widened to {PHRASE[days]}.')
+    if cited:
+        style.source_line([shown["meta"]])
+        notes.insert(0, f'Most cited first, among papers from {PHRASE[shown["days"]]} '
+                        '(papers from the last few weeks have hardly any citations yet).')
+        tail = f'Showing the {len(shown["rows"])} most cited of {shown["total"]:,} papers from {PHRASE[shown["days"]]}.'
+    else:
+        if p["widened_from"]:
+            n0 = p["first_total"]
+            notes.insert(0, f'Only {n0} paper{"s" if n0 != 1 else ""} in the last {p["widened_from"]} days, '
+                            f'so we widened to {PHRASE[days]}.')
+        tail = f'Showing the {len(p["rows"])} newest of {p["total"]:,} matches.'
     st.html("".join(f'<p class="pr-note" style="margin:2px 0">{n}</p>' for n in notes))
-    if not p["rows"]:
+    if not shown["rows"]:
         st.info("No papers matched, even over the last 12 months. Try fewer or broader keywords.",
                 icon=":material/search_off:")
         return
-    view = st.segmented_control("View", ["Cards", "Table"], default="Cards", key="view_papers",
-                                label_visibility="collapsed")
     if view == "Table":
-        _papers_table(p["rows"])
+        _papers_table(shown["rows"])
     else:
-        style.paper_cards(p["rows"], stars)
-        if p["total"] > len(p["rows"]):
-            st.html(f'<p class="pr-note">Showing the {len(p["rows"])} newest of {p["total"]:,} matches.</p>')
+        _cards(shown["rows"], stars)
+    if shown["total"] > len(shown["rows"]):
+        st.html(f'<p class="pr-note">{tail}</p>')
+    _downloads(shown["rows"], "paper_radar_most_cited" if cited else "paper_radar")
 
 
 def _pick(name: str) -> None:
@@ -232,13 +309,17 @@ def _section_people(radar, stars) -> None:
                          captions=[oa.author_caption(x) for x in cands], key=f'pick_{p["query"]}',
                          on_change=_pick, args=(p["query"],))
         if p["rows"]:
-            style.paper_cards(p["rows"], stars)
+            _cards(p["rows"], stars)
         else:
             st.html(f'<p class="pr-note">No new papers in {PHRASE[p["days"]]}.</p>')
 
 
+def _year_label(y: int, data: dict) -> str:
+    return f"{y} (so far)" if y == data.get("partial") else str(y)
+
+
 def _section_trends(client, radar) -> None:
-    y0, y1 = query.TREND_YEARS
+    y0, _ = query.trend_years()
     style.section_head("03", "TRENDS", f"How the field has moved since {y0}",
                        "Word size = number of papers tagged with that keyword in OpenAlex.")
     persons = [p for p in radar["persons"] if p.get("chosen")]
@@ -266,17 +347,20 @@ def _section_trends(client, radar) -> None:
             st.error(str(e), icon=":material/error:")
             return
         basis = f"All papers by {html.escape(src)}"
-    st.html(f'<p class="pr-note" style="margin:2px 0 8px">{basis} · {y0}–{y1}</p>')
+    y0, y1 = data["years"]
+    so_far = (f" · {y1} counts papers published so far this year, so its bar is still growing"
+              if data.get("partial") else "")
+    st.html(f'<p class="pr-note" style="margin:2px 0 8px">{basis} · {y0}–{y1}{so_far}</p>')
     style.source_line(data["metas"])
 
     years = list(range(y0, y1 + 1))
-    chart = pd.DataFrame({"Year": [str(y) for y in years], "Papers": [data["counts"][y] for y in years]})
+    chart = pd.DataFrame({"Year": [_year_label(y, data) for y in years], "Papers": [data["counts"][y] for y in years]})
     st.bar_chart(chart, x="Year", y="Papers", color=style.TEAL, height=230)
 
     cols = st.columns(3)
     for i, y in enumerate(years):
         with cols[i % 3]:
-            st.html(f'<div class="pr-year">{y} <span>· {data["counts"][y]:,} papers</span></div>')
+            st.html(f'<div class="pr-year">{_year_label(y, data)} <span>· {data["counts"][y]:,} papers</span></div>')
             if len(data["freqs"][y]) >= 3:
                 st.image(style.word_cloud(data["freqs"][y]), width="stretch")
             else:
@@ -290,18 +374,26 @@ def _section_trends(client, radar) -> None:
             f'<span class="pr-note">{r["base"]:.1%} → {r["recent"]:.1%}</span></div>'
             f'<div class="bar"><i style="width:{max(4, r["delta"] / top * 100):.0f}%"></i></div>'
             f'<b>+{r["delta"] * 100:.1f} pp</b></div>' for r in rise)
+        partial = data.get("partial")
+        so_far = f" ({partial} so far)" if partial and data.get("rising_to") == partial else ""
         st.html(f'<div style="margin-top:22px">{style.eyebrow("RISING TOPICS")}'
                 f'<p class="pr-sub">Share of papers tagged with each keyword, {rise[0]["base_label"]} → '
-                f'{rise[0]["recent_label"]}</p>{rows}</div>')
+                f'{rise[0]["recent_label"]}{so_far}</p>{rows}</div>')
 
 
-def _section_summaries() -> None:
-    style.section_head("04", "SUMMARIES", "AI summaries — coming soon",
-                       "The next version turns this radar into a weekly briefing for your lab.")
-    st.html('<div class="pr-soon"><div class="pr-steps">'
-            '<div><b>1</b>Pick papers worth reading</div><div><b>2</b>AI writes a 3-line summary</div>'
-            '<div><b>3</b>You approve it</div><div><b>4</b>Sent weekly to Telegram or email</div>'
-            '</div></div>')
+def _section_weekly() -> None:
+    """주간 메일은 이미 운영 중(설문 전 'coming soon' 안내를 바꿈). 내용은 n8n 주간 리포트 기준."""
+    style.section_head("04", "WEEKLY EMAIL", "Get your radar by email every week",
+                       "New papers on your keywords, new work from the person you follow, "
+                       "and a short AI summary of the week's trends.")
+    st.html('<div class="pr-soon" style="display:flex;flex-wrap:wrap;gap:12px 24px;align-items:center;'
+            'justify-content:space-between"><div class="pr-steps" style="margin-top:0">'
+            '<div><b>1</b>Log in with a one-time email code</div>'
+            '<div><b>2</b>Pick your keywords and a person to follow</div>'
+            '<div><b>3</b>Get your radar in your inbox every week</div></div>'
+            '<a href="?page=me" target="_self" style="background:var(--teal);color:#fff !important;'
+            'text-decoration:none !important;border-radius:10px;padding:10px 18px;font-weight:700;font-size:14px;'
+            'white-space:nowrap">Set up my weekly email →</a></div>')
 
 
 def _feedback() -> None:
@@ -320,8 +412,8 @@ def render(client: oa.OpenAlex, radar: dict) -> None:
     stars = {oa.norm_name(p["chosen"]["name"]) for p in radar["persons"] if p.get("chosen")}
     _header(radar)
     _section_refine(radar)
-    _section_papers(radar, stars)
+    _section_papers(client, radar, stars)
     _section_people(radar, stars)
     _section_trends(client, radar)
-    _section_summaries()
+    _section_weekly()
     _feedback()

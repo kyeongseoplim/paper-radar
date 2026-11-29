@@ -5,6 +5,7 @@
     .venv/Scripts/python prefetch.py --fresh                          # 저장본 무시하고 전부 새로 받기
 
 앱과 똑같은 엔진(core/query.py)을 쓰므로, 같은 검색어를 앱에 넣으면 저장본이 바로 쓰입니다.
+트렌드는 2020년~올해라 해가 바뀌면 새 저장본이 필요합니다(1월에 한 번 다시 실행). 그 전까지는 앱이 지난해까지 범위로 그립니다.
 """
 from __future__ import annotations
 
@@ -60,6 +61,13 @@ def main() -> int:
             print(f"[trend · {c['name']}] FAILED: {e}")
     if radar["field"]:
         print("[trend · field] " + ", ".join(f"{y}:{n}" for y, n in radar["field"]["counts"].items()))
+    if radar["groups"]:  # 'Most cited' 보기
+        try:
+            c = query.cited_papers(client, radar["groups"], scope=radar["scope"])
+            print(f"[most cited] {len(c['rows'])} of {c['total']} in last {c['days']} days")
+        except oa.FetchError as e:
+            ok = False
+            print(f"[most cited] FAILED: {e}")
     print(f"seed files: {len(list(oa.SEED_DIR.glob('*.json')))} in {oa.SEED_DIR}")
     print("DONE" if ok else "SOME STEPS FAILED — run again in a few minutes (saved parts are kept).")
     return 0 if ok else 1
