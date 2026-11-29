@@ -60,6 +60,13 @@ def main() -> int:
             print(f"[trend · {c['name']}] FAILED: {e}")
     if radar["field"]:
         print("[trend · field] " + ", ".join(f"{y}:{n}" for y, n in radar["field"]["counts"].items()))
+    if radar["groups"]:  # 'Most cited' 보기
+        try:
+            c = query.cited_papers(client, radar["groups"], scope=radar["scope"])
+            print(f"[most cited] {len(c['rows'])} of {c['total']} in last {c['days']} days")
+        except oa.FetchError as e:
+            ok = False
+            print(f"[most cited] FAILED: {e}")
     print(f"seed files: {len(list(oa.SEED_DIR.glob('*.json')))} in {oa.SEED_DIR}")
     print("DONE" if ok else "SOME STEPS FAILED — run again in a few minutes (saved parts are kept).")
     return 0 if ok else 1
