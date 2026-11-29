@@ -25,7 +25,11 @@ MAX_RETRY = 2        # 저장본이 없을 때 429 재시도 횟수
 MAX_WAIT = 30        # 429 때 한 번에 기다리는 최대 시간(초)
 WORK_TYPES = "article|preprint|conference-paper|review"
 SKIP_TYPES = {"dataset", "paratext", "erratum", "retraction", "peer-review", "other", "supplementary-materials"}
-SELECT = "id,display_name,publication_date,authorships,primary_location,doi,cited_by_count,type"
+SELECT = ("id,display_name,publication_date,authorships,primary_location,doi,cited_by_count,type,"
+          "abstract_inverted_index,open_access,best_oa_location")
+# 정렬: date = 최신순(기본, 캐시 키 그대로), cited = 인용 많은 순
+SORTS = {"date": "publication_date:desc", "cited": "cited_by_count:desc"}
+ABSTRACT_MAX = 2500  # 화면에 펼쳐 보이는 초록 최대 글자 수
 
 
 class FetchError(RuntimeError):
@@ -171,9 +175,33 @@ def norm_name(s: str) -> str:
     return re.sub(r"[^a-z]", "", clean(s).lower())
 
 
+def abstract_text(inv: dict | None, limit: int = ABSTRACT_MAX) -> str:
+    """OpenAlex 초록(단어 → 위치 목록)을 문장으로 되돌린다. 없으면 빈 문자열(예전 저장본·초록 없는 논문)."""
+    if not isinstance(inv, dict) or not inv:
+        return ""
+    words = sorted((p, w) for w, ps in inv.items() for p in (ps or []) if isinstance(p, int))
+    text = re.sub(r"\s+", " ", " ".join(w for _, w in words)).strip()
+    text = re.sub(r"^abstract\s*[:.\-–—]?\s*", "", text, flags=re.I)  # 'Abstract: …', 'ABSTRACT …'
+    if len(text) > limit:
+        text = text[:limit].rsplit(" ", 1)[0] + " …"
+    return clean(text)
+
+
+def free_copy(w: dict) -> tuple[str, str]:
+    """무료로 읽을 수 있는 원문 (url, "pdf" | "page"). 없으면 ("", "")."""
+    best = w.get("best_oa_location") or {}
+    if best.get("pdf_url"):
+        return best["pdf_url"], "pdf"
+    url = (w.get("open_access") or {}).get("oa_url") or best.get("landing_page_url") or ""
+    if not url:
+        return "", ""
+    return url, ("pdf" if re.search(r"\.pdf($|\?)|/pdf/", url, re.I) else "page")
+
+
 def parse_work(w: dict) -> dict:
     loc = w.get("primary_location") or {}
     src = loc.get("source") or {}
+    free_url, free_kind = free_copy(w)
     return {
         "id": w["id"].rsplit("/", 1)[-1],
         "title": clean(w.get("display_name")) or "(untitled)",
@@ -184,11 +212,14 @@ def parse_work(w: dict) -> dict:
         "type": w.get("type") or "",
         "cited": w.get("cited_by_count") or 0,
         "link": w.get("doi") or loc.get("landing_page_url") or w["id"],
+        "abstract": abstract_text(w.get("abstract_inverted_index")),
+        "free_url": free_url,
+        "free_kind": free_kind,
     }
 
 
-def tidy(rows: list[dict], exclude_zenodo: bool = True) -> list[dict]:
-    """제목 중복 제거(정식 출판본 우선), Zenodo·데이터셋 등 제외, 최신순."""
+def tidy(rows: list[dict], exclude_zenodo: bool = True, order: str = "date") -> list[dict]:
+    """제목 중복 제거(정식 출판본 우선), Zenodo·데이터셋 등 제외, 최신순(order="cited"면 인용 많은 순)."""
     def is_zenodo(r):
         return "zenodo" in r["venue"].lower() or "zenodo" in r["link"].lower()
 
@@ -201,17 +232,21 @@ def tidy(rows: list[dict], exclude_zenodo: bool = True) -> list[dict]:
         if k and k not in seen:
             seen.add(k)
             out.append(r)
+    if order == "cited":
+        return sorted(out, key=lambda r: (r["cited"], r["date"]), reverse=True)
     return sorted(out, key=lambda r: r["date"], reverse=True)
 
 
 # ---------- 조회 함수 ----------
 
-def recent_works(client: OpenAlex, groups, days: int, n: int, scope: Scope = NO_SCOPE):
+def recent_works(client: OpenAlex, groups, days: int, n: int, scope: Scope = NO_SCOPE, sort: str = "date"):
+    """sort="date"면 캐시 키가 예전과 같아 기존 저장본(seed_cache)을 그대로 쓴다."""
     filt = kw_filters(groups) + scope.filters() + window(days) + [f"type:{WORK_TYPES}"]
-    params = {"filter": ",".join(filt), "sort": "publication_date:desc",
+    params = {"filter": ",".join(filt), "sort": SORTS[sort],
               "per-page": min(50, n * 2 + 5), "select": SELECT}
-    data, meta = client.get("works", params, f"recent|{gkey(groups)}|{days}|{n}{scope.key()}")
-    rows = tidy([parse_work(w) for w in data["results"]])[:n]
+    tail = "" if sort == "date" else f"|s:{sort}"
+    data, meta = client.get("works", params, f"recent|{gkey(groups)}|{days}|{n}{scope.key()}{tail}")
+    rows = tidy([parse_work(w) for w in data["results"]], order=sort)[:n]
     return rows, data["meta"]["count"], meta
 
 
